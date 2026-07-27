@@ -11,7 +11,7 @@ const mimeByExtension: Record<string, string> = {
   webp: "image/webp",
 };
 
-export async function serveMedia(request: Request, env: Env, key: string): Promise<Response> {
+export async function serveMedia(request: Request, env: Pick<Env, "MEDIA">, key: string): Promise<Response> {
   const onlyIf = request.headers;
   const range = request.headers.get("range") ?? undefined;
   const object = await env.MEDIA.get(key, { onlyIf, ...(range ? { range: request.headers } : {}) });

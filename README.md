@@ -54,7 +54,7 @@ Cloudflare resources:
 | D1 | Videos, versions, imports, upload state, and current-version pointers |
 | R2 | Original sources, HLS playlists, fMP4 segments, captions, and posters |
 | Workflows | Durable Vimeo scans, imports, retries, and transcode orchestration |
-| Containers | FFmpeg/ffprobe processing with at most two `standard-2` instances |
+| Containers | FFmpeg/ffprobe processing with at most two `standard-2` instances; needed only while importing, uploading, or re-encoding |
 | Browser Rendering | Public Vimeo HLS source discovery when direct API files are unavailable |
 | Cloudflare Access | Account-member-only authentication for `/admin/*` |
 
@@ -64,7 +64,8 @@ Versioned media receives immutable caching, ETags, range support, and appropriat
 
 - Node.js 22 or newer.
 - Docker running locally so Wrangler can build the FFmpeg container image.
-- A Cloudflare account with Workers Paid and permission to create Workers, D1, R2, Workflows, Containers, Browser Rendering, and secrets.
+- A Cloudflare account with Workers Paid during setup and whenever importing, uploading, or re-encoding video. After encoding, the service can be switched to its playback-only deployment and the account can return to Workers Free.
+- Permission to create Workers, D1, R2, Workflows, Containers, Browser Rendering, and secrets.
 - A Cloudflare Zero Trust organization.
 - A Vimeo API app and authenticated personal access token with `public`, `private`, and `video_files` scopes.
 
@@ -324,17 +325,57 @@ npx wrangler tail
 
 The admin supports listing, filtering, publishing, unpublishing, resumable manual upload, replacement, retry, rollback, and deletion. Manual uploads are limited to 2 GiB and 15 minutes; Vimeo imports stream without that manual-upload ceiling.
 
+## Paid encoding and Free playback
+
+Workers Paid is required while vimeOpen imports, uploads, replaces, retries, or re-encodes video because those operations run FFmpeg in Cloudflare Containers. Containers are not used to serve an already encoded video. Normal playback reads metadata from D1 and streams HLS playlists and segments from R2 through the Worker.
+
+After every upload, import, and transcode has completed, replace the full deployment with the playback-only Worker:
+
+```sh
+npm run deploy:playback
+```
+
+The command runs the test suite, validates the playback-only build, discovers the exact D1 and R2 resources on the active deployment, refuses to continue while D1 reports active work, and then deploys `wrangler.playback.jsonc` to the same Worker. The public `/video/*` and `/media/*` URLs, D1 database, R2 bucket, videos, and scheduled credential-expiry cleanup remain unchanged. The deployment removes the Container, Durable Object, Workflow, and Browser Rendering bindings, then deletes vimeOpen's Container application so it no longer leaves a paid-only resource behind. `/admin/*`, imports, uploads, and encoding are disabled. The Container application is recreated automatically the next time `npm run deploy` runs on Workers Paid.
+
+Verify several public player URLs after this deployment. Then downgrade the Workers subscription in the Cloudflare dashboard:
+
+1. Open **Manage Account → Billing → Subscriptions**.
+2. Find the Workers subscription under **Active Subscriptions**.
+3. Select **Change** or **Cancel**, choose **Free**, and confirm.
+
+Cloudflare says downgrades take effect at the end of the current billing period and do not refund unused time. Make the change at least 24 hours before the billing date if the next renewal should be avoided.
+
+To import or upload more video later:
+
+1. Upgrade the account to Workers Paid.
+2. Restore the complete application with `npm run deploy`.
+3. Import, upload, replace, or retry video and wait until all work finishes.
+4. Run `npm run deploy:playback` again and verify playback.
+5. Return the Workers subscription to Free if desired.
+
+Do not downgrade the account while the full `wrangler.jsonc` deployment is active. It contains a paid-only Container binding. Deploy playback-only mode first.
+
+The Workers subscription is account-wide. If the same Cloudflare account runs other projects that require Workers Paid or Containers, keep the paid subscription; playback-only mode only removes vimeOpen's Container application.
+
 ## Cost model
 
-Expect charges from:
+There are two distinct cost phases:
 
-- The Workers Paid account subscription.
-- FFmpeg Container vCPU, memory, and disk time while encoding.
-- R2 storage for retained originals and adaptive renditions.
-- R2 write/read operations for playlists and segments.
-- Worker, Workflow, and Browser Rendering usage beyond included allowances.
+| Phase | Required plan | Main costs |
+|---|---|---|
+| Import, upload, replace, retry, or re-encode | Workers Paid, currently a $5 USD monthly minimum | Container compute plus R2 storage and operations; usage beyond included allowances is billed |
+| Playback-only after `npm run deploy:playback` | Workers Free is sufficient within its limits | No Workers subscription; R2 storage/operations above the R2 free tier can still be billed |
 
-Internet egress from R2 is currently free, but pricing and included allowances change. Review the current [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/), [Containers pricing](https://developers.cloudflare.com/containers/pricing/), and [R2 pricing](https://developers.cloudflare.com/r2/pricing/) before importing a large library. The admin estimate is intentionally conservative and is not a Cloudflare quote.
+Current published Cloudflare allowances and rates:
+
+- **Containers:** unavailable on Workers Free. The $5 Workers Paid minimum currently includes 375 vCPU-minutes, 25 GiB-hours of memory, and 200 GB-hours of disk per month. Additional usage is $0.000020 per vCPU-second, $0.0000025 per GiB-second, and $0.00000007 per GB-second. A `standard-2` instance provisions 1 vCPU, 6 GiB memory, and 12 GB disk. Charges start when an instance receives a request or is manually started and stop after it sleeps.
+- **Workers Free playback:** 100,000 dynamic Worker requests per day and 10 ms CPU time per invocation. Each player request, playlist, and HLS segment routed through `/video/*` or `/media/*` counts toward Worker usage, so video playback creates many requests. Static player assets are free and unlimited, but Free-plan dynamic requests stop working after the daily limit is exceeded.
+- **D1 Free:** 5 million rows read per day, 100,000 rows written per day, and 5 GB total storage.
+- **R2 Standard free tier:** 10 GB-month of storage, 1 million Class A operations, and 10 million Class B operations per month, with free Internet egress. Above that tier, current Standard rates are $0.015 per GB-month, $4.50 per million Class A operations, and $0.36 per million Class B operations.
+
+Retained originals and all adaptive renditions count toward R2 storage. Encoding also creates many segment writes; playback creates segment reads. Consequently, downgrading Workers to Free removes the $5 Workers subscription but does not guarantee a $0 Cloudflare bill if the library or view volume exceeds R2's free tier.
+
+Pricing and included allowances change. Review the current [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/), [Containers pricing](https://developers.cloudflare.com/containers/pricing/), [R2 pricing](https://developers.cloudflare.com/r2/pricing/), and [Cloudflare subscription cancellation guide](https://developers.cloudflare.com/billing/manage/cancel-subscription/) before importing a large library or changing plans. The admin estimate is intentionally conservative and is not a Cloudflare quote.
 
 ## Security notes
 

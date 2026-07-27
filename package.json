@@ -12,6 +12,7 @@
     "test:watch": "vitest",
     "dev": "npm run build:client && wrangler dev",
     "deploy": "npm run check && wrangler deploy && wrangler d1 migrations apply DB --remote",
+    "deploy:playback": "node scripts/deploy-playback.mjs",
     "setup": "node scripts/setup.mjs",
     "setup:access": "node scripts/configure-access.mjs"
   },

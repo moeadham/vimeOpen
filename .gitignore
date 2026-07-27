@@ -1,6 +1,7 @@
 node_modules/
 dist/
 .wrangler/
+.wrangler.playback.*.jsonc
 .dev.vars
 .env
 .env.*
