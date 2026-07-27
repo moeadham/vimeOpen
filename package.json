@@ -1,0 +1,36 @@
+{
+  "name": "vimeopen",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:client": "node scripts/build-client.mjs",
+    "build": "npm run build:client && wrangler deploy --dry-run --outdir dist/worker",
+    "cf-typegen": "wrangler types",
+    "check": "npm run build:client && npm run cf-typegen && tsc --noEmit && npm run test",
+    "test": "vitest run && npm --prefix container test",
+    "test:watch": "vitest",
+    "dev": "npm run build:client && wrangler dev",
+    "deploy": "npm run check && wrangler deploy && wrangler d1 migrations apply DB --remote",
+    "setup": "node scripts/setup.mjs",
+    "setup:access": "node scripts/configure-access.mjs"
+  },
+  "dependencies": {
+    "@cloudflare/containers": "0.3.7",
+    "hls.js": "1.6.13",
+    "hono": "4.12.32",
+    "jose": "6.1.0",
+    "zod": "4.1.12"
+  },
+  "devDependencies": {
+    "@cloudflare/puppeteer": "^1.1.0",
+    "@types/node": "24.4.0",
+    "esbuild": "0.25.10",
+    "typescript": "5.9.2",
+    "vitest": "3.2.7",
+    "wrangler": "4.114.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

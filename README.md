@@ -1,0 +1,350 @@
+# vimeOpen
+
+vimeOpen is a self-hosted, Vimeo-URL-compatible adaptive video service for Cloudflare. It imports a Vimeo library, preserves numeric video IDs, creates multi-bitrate HLS renditions, and serves iframe URLs that can replace `player.vimeo.com` by changing only the hostname.
+
+```html
+<!-- Before -->
+<iframe
+  src="https://player.vimeo.com/video/123456789?background=1&autoplay=1"
+  allow="autoplay; fullscreen; picture-in-picture"
+></iframe>
+
+<!-- After -->
+<iframe
+  src="https://vimeopen.<your-workers-subdomain>.workers.dev/video/123456789?background=1&autoplay=1"
+  allow="autoplay; fullscreen; picture-in-picture"
+></iframe>
+```
+
+The project is intended for people who want to move owned videos away from a recurring hosted-video subscription while retaining adaptive streaming and existing iframe IDs. Cloudflare usage and storage are still billed according to the resources consumed.
+
+## What it provides
+
+- Vimeo-compatible `/video/<id>` iframe URLs.
+- Adaptive HLS playback using native HLS on Safari/iOS and pinned `hls.js` elsewhere.
+- Aspect-ratio-safe square, portrait, landscape, rotated, and unusual-size transcoding.
+- Durable, resumable Vimeo library imports and manual uploads.
+- Retained originals, versioned renditions, rollback, publish/unpublish, retry, and deletion.
+- A Cloudflare Access-protected admin interface.
+- Vimeo metadata, privacy state, captions, and numeric video ID preservation.
+- No Vimeo requests after a video has been successfully imported and published.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Vimeo["Vimeo API / source media"] --> Import["Import Workflow"]
+    Admin["Access-protected admin"] --> Import
+    Admin --> Upload["Resumable upload"]
+    Import --> R2["R2 originals"]
+    Upload --> R2
+    R2 --> Container["FFmpeg Container"]
+    Container --> Streams["R2 adaptive HLS"]
+    Import --> D1["D1 metadata and job state"]
+    Container --> D1
+    Player["Public Worker player"] --> D1
+    Player --> Streams
+```
+
+Cloudflare resources:
+
+| Resource | Purpose |
+|---|---|
+| Workers | Public player, admin API, media responses, and static assets |
+| D1 | Videos, versions, imports, upload state, and current-version pointers |
+| R2 | Original sources, HLS playlists, fMP4 segments, captions, and posters |
+| Workflows | Durable Vimeo scans, imports, retries, and transcode orchestration |
+| Containers | FFmpeg/ffprobe processing with at most two `standard-2` instances |
+| Browser Rendering | Public Vimeo HLS source discovery when direct API files are unavailable |
+| Cloudflare Access | Account-member-only authentication for `/admin/*` |
+
+Versioned media receives immutable caching, ETags, range support, and appropriate HLS MIME types. A replacement becomes current only after its complete playlist and segment graph exists in R2.
+
+## Requirements
+
+- Node.js 22 or newer.
+- Docker running locally so Wrangler can build the FFmpeg container image.
+- A Cloudflare account with Workers Paid and permission to create Workers, D1, R2, Workflows, Containers, Browser Rendering, and secrets.
+- A Cloudflare Zero Trust organization.
+- A Vimeo API app and authenticated personal access token with `public`, `private`, and `video_files` scopes.
+
+The `video_files` scope and direct source/download links can depend on the Vimeo account plan. Publicly playable videos can fall back to the public player's HLS source. Videos Vimeo does not expose remain listed as individual failures and can be uploaded manually.
+
+## Automated setup
+
+Install dependencies and authenticate Wrangler:
+
+```sh
+npm ci
+npx wrangler login
+```
+
+Complete the two short dashboard prerequisites below, load the resulting Cloudflare API token without placing the value in shell history, and run setup:
+
+```sh
+read -s CLOUDFLARE_API_TOKEN
+export CLOUDFLARE_API_TOKEN
+npm run setup
+```
+
+If Wrangler can access more than one account, select the target account:
+
+```sh
+export CLOUDFLARE_ACCOUNT_ID="your-account-id"
+read -s CLOUDFLARE_API_TOKEN
+export CLOUDFLARE_API_TOKEN
+npm run setup
+```
+
+The setup command:
+
+1. Verifies the Wrangler login and selected account.
+2. Builds the clients, generates binding types, type-checks, and runs all tests.
+3. Deploys the Worker, Workflows, Browser binding, and FFmpeg Container.
+4. Lets Wrangler automatically provision D1 and R2.
+5. Detects the resulting `workers.dev` origin.
+6. Generates a random 256-bit Vimeo-token encryption key and installs it as a Worker secret.
+7. Stores the public Worker origin as a secret for background source discovery.
+8. Applies all D1 migrations.
+9. Configures Cloudflare Access for `/admin/*`.
+10. Installs the Access issuer and audience secrets used for defense-in-depth JWT validation.
+11. Runs a production health check and prints the player and admin URLs.
+
+The generated encryption key is never printed. Rerunning setup preserves an existing encryption key rather than rotating it.
+
+To use a custom domain instead of the emitted `workers.dev` URL:
+
+```sh
+export VIMEOPEN_PUBLIC_ORIGIN="https://video.example.com"
+read -s CLOUDFLARE_API_TOKEN
+export CLOUDFLARE_API_TOKEN
+npm run setup
+```
+
+The custom domain must already route to this Worker before the final health check.
+
+### What still requires dashboard setup
+
+Wrangler provisions and deploys the application resources, but it does not currently create Cloudflare Access applications or policies. The setup script handles Access through Cloudflare's API; creating the narrowly scoped API token itself remains a dashboard action.
+
+#### 1. Activate Cloudflare Zero Trust
+
+If the account has never used Zero Trust:
+
+1. Open the [Cloudflare Zero Trust dashboard](https://one.dash.cloudflare.com/).
+2. Select the target account.
+3. Complete onboarding and choose a unique team name. This creates a domain such as `your-team.cloudflareaccess.com`.
+4. Leave the Cloudflare identity provider enabled. New Zero Trust organizations normally add it by default.
+
+The setup script discovers the team domain through the API. You do not need to copy it into a configuration file.
+
+#### 2. Create the Access configuration token
+
+1. Open [Cloudflare API Tokens](https://dash.cloudflare.com/profile/api-tokens).
+2. Select **Create Token**, then **Create Custom Token**.
+3. Add these account permissions with **Edit** access:
+   - **Access: Apps and Policies**
+   - **Access: Organizations, Identity Providers, and Groups**
+4. Under account resources, include only the account that will host vimeOpen.
+5. Create and copy the token.
+6. Read it into `CLOUDFLARE_API_TOKEN` with hidden input, as shown above. Do not put it in `.dev.vars`, `wrangler.jsonc`, source control, or shell history.
+
+The token is used only by the local setup script. It is never installed in the Worker.
+
+If setup is run without this token, the public service is still deployed, but `/admin/*` deliberately remains locked. Finish Access later using the exact account ID and hostname printed by setup:
+
+```sh
+export CLOUDFLARE_ACCOUNT_ID="your-account-id"
+export VIMEOPEN_HOSTNAME="vimeopen.your-subdomain.workers.dev"
+read -s CLOUDFLARE_API_TOKEN
+export CLOUDFLARE_API_TOKEN
+npm run setup:access
+```
+
+#### Manual Access fallback
+
+If the API script cannot configure an older or organization-managed Zero Trust account:
+
+1. In **Zero Trust → Integrations → Identity providers**, add or edit **Cloudflare**.
+2. Enable **Restrict to account members**.
+3. In **Zero Trust → Access controls → Applications**, create a self-hosted application.
+4. Set its public hostname to `your-vimeopen-host/admin/*`.
+5. Select only the Cloudflare identity provider and enable automatic redirect.
+6. Create an Allow policy whose Include selector is **Cloudflare Account Member** for the current account.
+7. Copy the application's audience tag and the Zero Trust team domain.
+8. Install both values interactively:
+
+```sh
+npx wrangler secret put ACCESS_TEAM_DOMAIN
+npx wrangler secret put ACCESS_AUD
+```
+
+Do not add One-time PIN as an allowed login method. Admin handlers independently verify the Access JWT issuer, audience, signature, and expiry.
+
+Cloudflare's [identity provider documentation](https://developers.cloudflare.com/cloudflare-one/integrations/identity-providers/) and [Access policy selector reference](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/) contain the current dashboard names and screenshots.
+
+## Create the Vimeo credentials
+
+This step belongs to Vimeo and cannot be performed by Wrangler:
+
+1. Sign in as the primary owner of the Vimeo library.
+2. Open [Vimeo My Apps](https://developer.vimeo.com/apps) and select **Create an app**.
+3. Give the app a name and description. A personal migration can be limited to your own account.
+4. Open the created app and copy its **Client ID**. This is the app ID requested by vimeOpen; the client secret is not needed.
+5. Under **Authentication → Generate Access Token**, choose **Authenticated (you)**.
+6. Select the `public`, `private`, and `video_files` scopes.
+7. Generate and copy the personal access token.
+
+Vimeo's [API app walkthrough](https://help.vimeo.com/hc/en-us/articles/12427832381457-How-to-create-an-API-app) and [personal access token walkthrough](https://help.vimeo.com/hc/en-us/articles/12427789081745-How-to-generate-a-personal-access-token) include screenshots of these controls.
+
+Treat the Vimeo token like a password. vimeOpen sends it only to the protected admin endpoint, verifies that it belongs to the supplied app, encrypts it with AES-256-GCM, and deletes the encrypted copy when the import finishes or after seven days.
+
+## Import a Vimeo library
+
+1. Open the admin URL printed by setup.
+2. Authenticate with the normal Cloudflare account login and MFA.
+3. Open **Imports**, enter the Vimeo app ID and personal access token, and select **Scan library**.
+4. Wait for the durable scan to finish. The page may be closed safely.
+5. Review video count, source bytes, duration, projected adaptive storage, and warnings.
+6. Confirm the import.
+
+The importer paginates the entire uploaded-video library, retains every numeric Vimeo ID, imports metadata/privacy/captions, and creates deterministic child transcode jobs. Publicly viewable and embeddable videos publish automatically; private, password-protected, members-only, or restricted videos remain unpublished.
+
+Source preference is:
+
+1. Original/source download.
+2. Highest-quality progressive download.
+3. Authenticated Vimeo HLS.
+4. Public player HLS for publicly playable videos.
+
+If Cloudflare Browser Rendering cannot resolve a public player because Vimeo presents a challenge, the import stays visible with per-video errors. The admin can attach validated `vimeocdn.com` HLS URLs or the files can be uploaded manually. Transfer, remuxing, encoding, R2 upload, verification, and publishing all run on Cloudflare and continue after the browser closes.
+
+## Replace existing embeds
+
+Keep the iframe path, numeric ID, query parameters, and iframe attributes. Change only the hostname:
+
+```text
+https://player.vimeo.com/video/123456789
+```
+
+becomes:
+
+```text
+https://vimeopen.<your-workers-subdomain>.workers.dev/video/123456789
+```
+
+If the parent website has a Content Security Policy, add the exact deployed hostname to `frame-src`:
+
+```text
+frame-src 'self' https://vimeopen.<your-workers-subdomain>.workers.dev https://player.vimeo.com;
+```
+
+Keep Vimeo in the policy while testing. Remove it only after every embed has migrated.
+
+## Adaptive streaming and aspect ratios
+
+FFmpeg creates four-second fragmented-MP4 HLS segments with aligned closed GOPs and shared AAC-LC audio. The normal ladder uses 360p, 540p, 720p, and 1080p envelopes, omitting levels larger than the source.
+
+For every input, the transcoder:
+
+1. Reads coded dimensions, sample/display aspect ratio, frame rate, and rotation.
+2. Physically normalizes rotation and square pixels.
+3. Fits the video into orientation-appropriate rendition boxes without cropping, stretching, or upscaling.
+4. Rounds dimensions to even H.264 sizes.
+5. Adds an exact source-sized top rendition when useful.
+
+Examples include `360×360` square, `360×640` portrait, `640×360` landscape, `480×360` 4:3, and `360×450` 4:5 outputs. The player defaults to `object-fit: contain`; use `fit=cover` explicitly when cropping is desired.
+
+## Query compatibility
+
+The iframe URL accepts Vimeo-style booleans as either `1`/`0` or `true`/`false`. With `background=1`, autoplay, mute, loop, and hidden controls become defaults; explicit values override them.
+
+| Parameter | Support |
+|---|---|
+| `background`, `autoplay`, `muted`, `loop`, `controls` | Supported |
+| `autopause` | Supported; defaults on. Use `autopause=0` for simultaneous playback |
+| `playsinline` | Supported; defaults on |
+| `keyboard` | Space/K playback, arrow seeking, M mute, F fullscreen, P picture-in-picture |
+| `pip`, `fullscreen` | Supported through native browser capabilities and controls |
+| `airplay`, `chromecast` | Native remote-playback capability flags where supported |
+| `quality`, `initial_quality` | Selects an initial hls.js rendition and then returns to adaptive streaming |
+| `min_quality`, `max_quality` | Constrains hls.js adaptive selection to available renditions |
+| `cc` | Disables HLS text tracks when false |
+| `texttrack`, `defaultTextTrack` | Selects an available language such as `en`, `en-US`, or `en.captions` |
+| `preload` | Supports `none`, `metadata`, `auto`, and the `_on_hover` variants |
+| `transparent` | `transparent=0` uses a black canvas |
+| `#t=1m2s`, `t`, `startTime` | Starts at the requested timecode |
+| `poster` | Overrides the imported poster URL |
+| `fit=cover` | vimeOpen extension; the default is `contain` |
+| `dnt` | Always satisfied: no viewer analytics, advertising, or tracking cookies |
+
+Quality constraints apply to the hls.js path. Safari/iOS uses native HLS and lets the operating system choose adaptive renditions.
+
+Harmless no-ops because vimeOpen has no Vimeo branding or decorative chrome: `badge`, `byline`, `color`, `colors`, `play_button_position`, `portrait`, `title`, `unmute_button`, and `vimeo_logo`. Width and height belong on the parent iframe or CSS.
+
+Not implemented: multiple audio-track selection, chapters, custom Chromecast/AirPlay buttons, interactive-video features, granular native-control visibility, `skipping_forward`, transcripts, thumbnail selection, Ask AI, and segmented-playback controls. Those require additional imported data or a custom control layer.
+
+## Storage layout
+
+```text
+sources/<video-id>/<version-id>/original
+streams/<video-id>/<version-id>/master.m3u8
+streams/<video-id>/<version-id>/<rendition>/*
+streams/<video-id>/<version-id>/captions/*
+streams/<video-id>/<version-id>/poster.jpg
+```
+
+Originals and old versions are retained for rollback and re-encoding until deleted in admin.
+
+## Operations
+
+Run the complete validation suite:
+
+```sh
+npm run check
+```
+
+Deploy later changes and apply pending migrations:
+
+```sh
+npm run deploy
+```
+
+Develop locally:
+
+```sh
+npm run dev
+```
+
+Inspect production logs:
+
+```sh
+npx wrangler tail
+```
+
+The admin supports listing, filtering, publishing, unpublishing, resumable manual upload, replacement, retry, rollback, and deletion. Manual uploads are limited to 2 GiB and 15 minutes; Vimeo imports stream without that manual-upload ceiling.
+
+## Cost model
+
+Expect charges from:
+
+- The Workers Paid account subscription.
+- FFmpeg Container vCPU, memory, and disk time while encoding.
+- R2 storage for retained originals and adaptive renditions.
+- R2 write/read operations for playlists and segments.
+- Worker, Workflow, and Browser Rendering usage beyond included allowances.
+
+Internet egress from R2 is currently free, but pricing and included allowances change. Review the current [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/), [Containers pricing](https://developers.cloudflare.com/containers/pricing/), and [R2 pricing](https://developers.cloudflare.com/r2/pricing/) before importing a large library. The admin estimate is intentionally conservative and is not a Cloudflare quote.
+
+## Security notes
+
+- `/admin/*` is protected both by Cloudflare Access and Worker-side JWT verification.
+- Vimeo credentials are encrypted with AES-256-GCM and never sent to Containers.
+- Workflow payloads contain internal IDs, not plaintext Vimeo credentials.
+- Containers receive time-limited source access and may write only beneath the assigned version prefix.
+- Private Vimeo videos are imported but remain unpublished unless an administrator explicitly publishes them.
+- Published media URLs are public. Do not publish content that must remain access-controlled.
+
+## License
+
+[MIT](LICENSE)

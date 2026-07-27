@@ -1,0 +1,124 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+
+const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
+const token = process.env.CLOUDFLARE_API_TOKEN;
+const hostname = process.env.VIMEOPEN_HOSTNAME;
+if (!accountId || !token || !hostname) {
+  console.error("Required: CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN, VIMEOPEN_HOSTNAME");
+  process.exit(1);
+}
+if (!/^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}$/.test(hostname)) {
+  throw new Error("VIMEOPEN_HOSTNAME must be a hostname without a scheme or path");
+}
+
+const base = `https://api.cloudflare.com/client/v4/accounts/${accountId}`;
+async function cf(path, init = {}) {
+  const response = await fetch(`${base}${path}`, {
+    ...init,
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...init.headers },
+  });
+  const body = await response.json();
+  if (!response.ok || !body.success) throw new Error(`${init.method || "GET"} ${path}: ${JSON.stringify(body.errors || body)}`);
+  return body.result;
+}
+
+const organization = await cf("/access/organizations");
+const teamDomain = organization?.auth_domain;
+if (!teamDomain) {
+  throw new Error(
+    "This account does not have a Zero Trust team domain. Complete Zero Trust onboarding in the dashboard, then rerun.",
+  );
+}
+
+const idps = await cf("/access/identity_providers");
+let idp = idps.find((item) => item.type === "cloudflare");
+if (!idp) {
+  idp = await cf("/access/identity_providers", {
+    method: "POST",
+    body: JSON.stringify({ name: "Cloudflare", type: "cloudflare", config: { restrict_to_account_members: true } }),
+  });
+  console.log("Created Cloudflare identity provider restricted to account members.");
+} else if (!idp.config?.restrict_to_account_members) {
+  if (idp.read_only) throw new Error("The existing Cloudflare identity provider is read-only and is not restricted to account members");
+  idp = await cf(`/access/identity_providers/${idp.id}`, {
+    method: "PUT",
+    body: JSON.stringify({ name: idp.name || "Cloudflare", type: "cloudflare", config: { ...idp.config, restrict_to_account_members: true } }),
+  });
+  console.log("Restricted the existing Cloudflare identity provider to account members.");
+}
+
+const domain = `${hostname}/admin/*`;
+const apps = await cf("/access/apps");
+let app = apps.find((item) => item.domain === domain || item.destinations?.some((destination) => destination.uri === domain));
+if (!app) {
+  app = await cf("/access/apps", {
+    method: "POST",
+    body: JSON.stringify({
+      name: "vimeOpen Admin",
+      type: "self_hosted",
+      domain,
+      destinations: [{ type: "public", uri: domain }],
+      session_duration: "24h",
+      allowed_idps: [idp.id],
+      auto_redirect_to_identity: true,
+      app_launcher_visible: false,
+    }),
+  });
+  console.log(`Created Access application for ${domain}.`);
+} else {
+  const allowedIdps = app.allowed_idps ?? [];
+  if (allowedIdps.length !== 1 || allowedIdps[0] !== idp.id || !app.auto_redirect_to_identity) {
+    throw new Error(
+      `An Access application already exists for ${domain}, but it is not restricted to the Cloudflare identity provider. `
+      + "Review or remove that application, then rerun.",
+    );
+  }
+}
+
+const policies = await cf(`/access/apps/${app.id}/policies`);
+const accountMemberPolicies = policies.filter((policy) =>
+  policy.decision === "allow"
+  && policy.include?.length === 1
+  && policy.include[0]?.cloudflare_account_member?.account_id === accountId
+  && !(policy.require?.length)
+  && !(policy.exclude?.length));
+if (policies.some((policy) => !accountMemberPolicies.includes(policy))) {
+  throw new Error(
+    `The existing Access application for ${domain} contains policies other than the account-member-only policy. `
+    + "Review or remove those policies, then rerun.",
+  );
+}
+if (accountMemberPolicies.length > 1) {
+  throw new Error(`The Access application for ${domain} has duplicate account-member policies. Remove the duplicate, then rerun.`);
+}
+const hasAccountMemberPolicy = accountMemberPolicies.length === 1;
+if (!hasAccountMemberPolicy) {
+  await cf(`/access/apps/${app.id}/policies`, {
+    method: "POST",
+    body: JSON.stringify({
+      name: "Current Cloudflare account members",
+      decision: "allow",
+      precedence: 1,
+      include: [{ cloudflare_account_member: { account_id: accountId } }],
+    }),
+  });
+  console.log("Created Cloudflare Account Member allow policy.");
+}
+
+const temporaryDirectory = mkdtempSync(join(tmpdir(), "vimeopen-access-"));
+try {
+  const secretsFile = join(temporaryDirectory, "access-secrets.json");
+  writeFileSync(secretsFile, JSON.stringify({
+    ACCESS_TEAM_DOMAIN: teamDomain.replace(/^https?:\/\//, "").replace(/\/+$/, ""),
+    ACCESS_AUD: app.aud,
+  }), { mode: 0o600 });
+  const npx = process.platform === "win32" ? "npx.cmd" : "npx";
+  const result = spawnSync(npx, ["wrangler", "secret", "bulk", secretsFile], { stdio: "inherit" });
+  if (result.status !== 0) throw new Error("Could not set Worker Access secrets");
+} finally {
+  rmSync(temporaryDirectory, { recursive: true, force: true });
+}
+console.log(`Access is configured for https://${hostname}/admin/*.`);

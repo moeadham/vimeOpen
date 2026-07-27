@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.wrangler/
+.dev.vars
+.env
+.env.*
+!.env.example
+worker-configuration.d.ts
+public/player-*.js
+public/admin-*.js
+public/hls.min.js
+container/node_modules/
+container/dist/
+.DS_Store
+*.log
+*.cpuprofile

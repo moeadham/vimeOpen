@@ -1,0 +1,69 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "vimeopen",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-27",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": true,
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
+  "triggers": {
+    "crons": ["17 3 * * *"]
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "MEDIA"
+    }
+  ],
+  "browser": {
+    "binding": "BROWSER"
+  },
+  "workflows": [
+    {
+      "binding": "VIMEO_IMPORT",
+      "name": "vimeopen-vimeo-import",
+      "class_name": "VimeoImportWorkflow"
+    },
+    {
+      "binding": "TRANSCODE",
+      "name": "vimeopen-transcode",
+      "class_name": "TranscodeWorkflow"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "FFMPEG",
+        "class_name": "FfmpegContainer"
+      }
+    ]
+  },
+  "containers": [
+    {
+      "class_name": "FfmpegContainer",
+      "image": "./container/Dockerfile",
+      "instance_type": "standard-2",
+      "max_instances": 2
+    }
+  ],
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["FfmpegContainer"]
+    }
+  ]
+}

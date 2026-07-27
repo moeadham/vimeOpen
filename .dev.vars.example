@@ -1,0 +1,4 @@
+PUBLIC_ORIGIN=https://vimeopen.your-workers-subdomain.workers.dev
+ACCESS_TEAM_DOMAIN=your-team.cloudflareaccess.com
+ACCESS_AUD=your-access-application-audience-tag
+VIMEO_TOKEN_ENCRYPTION_KEY=base64-encoded-32-byte-key
