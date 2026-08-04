@@ -1,6 +1,7 @@
 import { Container, type OutboundHandler } from "@cloudflare/containers";
 import type { Env } from "./types";
 import { assertSafeId, HttpError } from "./http";
+import { runWithImmediateDestroy } from "./container-lifecycle";
 
 type OutputParams = { prefix: string; sourceKey: string };
 type InputParams = { sourceKey: string };
@@ -74,11 +75,26 @@ const outputR2: OutboundHandler<Env, OutputParams> = async (request, env, ctx) =
 
 export class FfmpegContainer extends Container<Env> {
   defaultPort = 8080;
-  sleepAfter = "30s";
+  // This is an encoder, not an application server. The normal path destroys
+  // the instance as soon as FFmpeg returns. This short timer is only a crash
+  // fallback for an interrupted Worker/Workflow request.
+  sleepAfter = "10s";
   enableInternet = true;
 
+  override async onActivityExpired(): Promise<void> {
+    // Container's default idle action is SIGTERM, which Cloudflare may allow
+    // up to 15 minutes before SIGKILL. Batch encoders have no useful idle work,
+    // so force teardown instead.
+    await this.destroy();
+  }
+
   async fetch(request: Request): Promise<Response> {
-    if (request.method !== "POST" || new URL(request.url).pathname !== "/encode") {
+    const pathname = new URL(request.url).pathname;
+    if (request.method === "POST" && pathname === "/destroy") {
+      await this.destroy();
+      return new Response(null, { status: 204 });
+    }
+    if (request.method !== "POST" || pathname !== "/encode") {
       return new Response("Not found", { status: 404 });
     }
     const job = await request.clone().json<{ videoId: string; versionId: string; sourceKey: string }>();
@@ -86,7 +102,7 @@ export class FfmpegContainer extends Container<Env> {
     const versionId = assertSafeId(job.versionId, "version ID");
     const sourceKey = `sources/${videoId}/${versionId}/original`;
     if (job.sourceKey !== sourceKey) throw new HttpError(400, "Invalid source key");
-    try {
+    return runWithImmediateDestroy(async () => {
       await this.setOutboundByHosts({
         "input.r2": { method: "inputR2", params: { sourceKey } },
         "output.r2": { method: "outputR2", params: { prefix: `streams/${videoId}/${versionId}/`, sourceKey } },
@@ -99,12 +115,7 @@ export class FfmpegContainer extends Container<Env> {
       const upstream = await this.containerFetch(request, 8080);
       const body = await upstream.arrayBuffer();
       return new Response(body, { status: upstream.status, statusText: upstream.statusText, headers: upstream.headers });
-    } finally {
-      // Encoding has completed (or failed) and all durable output is already in
-      // R2. A graceful SIGTERM can keep billable compute alive for up to the
-      // platform shutdown window, so destroy the batch instance immediately.
-      await this.destroy();
-    }
+    }, () => this.destroy(), { videoId, versionId });
   }
 }
 

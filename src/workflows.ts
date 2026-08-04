@@ -248,6 +248,26 @@ export class TranscodeWorkflow extends WorkflowEntrypoint<Env, TranscodeWorkflow
       }
       throw error;
     } finally {
+      // This is independent of FfmpegContainer.fetch()'s own finally block.
+      // Workflow steps are durable, so this still runs when an encode request
+      // times out or the Container Durable Object is interrupted. The request
+      // reaches only the DO and never starts a stopped container.
+      await step.do("ensure FFmpeg container is destroyed", {
+        retries: { limit: 10, delay: "5 seconds", backoff: "constant" },
+        timeout: "1 minute",
+      }, async () => {
+        const response = await this.env.FFMPEG.getByName(versionId).fetch("https://container.internal/destroy", {
+          method: "POST",
+        });
+        if (!response.ok) {
+          throw new Error(`FFmpeg container destroy failed (${response.status}): ${(await response.text()).slice(0, 500)}`);
+        }
+      }).catch((error) => {
+        console.error("ffmpeg_container_workflow_cleanup_failed", {
+          versionId,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      });
       if (importId) await reconcileImport(this.env, importId);
     }
   }

@@ -329,6 +329,8 @@ The admin supports listing, filtering, publishing, unpublishing, resumable manua
 
 Workers Paid is required while vimeOpen imports, uploads, replaces, retries, or re-encodes video because those operations run FFmpeg in Cloudflare Containers. Containers are not used to serve an already encoded video. Normal playback reads metadata from D1 and streams HLS playlists and segments from R2 through the Worker.
 
+Each transcode gets its own Container instance. The application force-destroys that instance as soon as FFmpeg succeeds or fails; it does not keep an encoder warm for future work. A second, durable Workflow cleanup request independently destroys the instance, and a 10-second idle watchdog force-destroys it if an interrupted request bypasses both normal cleanup paths. Cold starts are an intentional tradeoff for avoiding idle Container compute.
+
 After every upload, import, and transcode has completed, replace the full deployment with the playback-only Worker:
 
 ```sh
@@ -368,7 +370,7 @@ There are two distinct cost phases:
 
 Current published Cloudflare allowances and rates:
 
-- **Containers:** unavailable on Workers Free. The $5 Workers Paid minimum currently includes 375 vCPU-minutes, 25 GiB-hours of memory, and 200 GB-hours of disk per month. Additional usage is $0.000020 per vCPU-second, $0.0000025 per GiB-second, and $0.00000007 per GB-second. A `standard-2` instance provisions 1 vCPU, 6 GiB memory, and 12 GB disk. Charges start when an instance receives a request or is manually started and stop after it sleeps.
+- **Containers:** unavailable on Workers Free. The $5 Workers Paid minimum currently includes 375 vCPU-minutes, 25 GiB-hours of memory, and 200 GB-hours of disk per month. Additional usage is $0.000020 per vCPU-second, $0.0000025 per GiB-second, and $0.00000007 per GB-second. A `standard-2` instance provisions 1 vCPU, 6 GiB memory, and 12 GB disk. Charges start when an instance receives a request or is manually started. vimeOpen destroys each encoder immediately when its transcode ends, with a 10-second force-destroy watchdog as a last resort; it does not retain warm encoders between jobs.
 - **Workers Free playback:** 100,000 dynamic Worker requests per day and 10 ms CPU time per invocation. Each player request, playlist, and HLS segment routed through `/video/*` or `/media/*` counts toward Worker usage, so video playback creates many requests. Static player assets are free and unlimited, but Free-plan dynamic requests stop working after the daily limit is exceeded.
 - **D1 Free:** 5 million rows read per day, 100,000 rows written per day, and 5 GB total storage.
 - **R2 Standard free tier:** 10 GB-month of storage, 1 million Class A operations, and 10 million Class B operations per month, with free Internet egress. Above that tier, current Standard rates are $0.015 per GB-month, $4.50 per million Class A operations, and $0.36 per million Class B operations.
