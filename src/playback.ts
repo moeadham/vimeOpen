@@ -4,6 +4,12 @@ import { HttpError } from "./http";
 import { expireImportCredentials } from "./maintenance";
 import { registerPlaybackRoutes } from "./playback-routes";
 
+// Cloudflare keeps Durable Object class migrations attached to the Worker even
+// when playback-only mode removes the binding. Keep the historical class
+// export so the script can be updated without recreating its Container app.
+export { FfmpegContainer } from "./container";
+export { ContainerProxy } from "@cloudflare/containers";
+
 type PlaybackEnv = Pick<Env, "ASSETS" | "DB" | "MEDIA">;
 
 const app = new Hono<{ Bindings: PlaybackEnv }>();
