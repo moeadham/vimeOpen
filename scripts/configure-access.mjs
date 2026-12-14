@@ -1,7 +1,14 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import {
+  assertServiceTokenName,
+  classifyPolicies,
+  nextPrecedence,
+  policyAdmitsServiceToken,
+  serviceTokenPolicyBody,
+} from "./access-policies.mjs";
 
 const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
 const token = process.env.CLOUDFLARE_API_TOKEN;
@@ -13,6 +20,13 @@ if (!accountId || !token || !hostname) {
 if (!/^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}$/.test(hostname)) {
   throw new Error("VIMEOPEN_HOSTNAME must be a hostname without a scheme or path");
 }
+
+// Optional: a named Access service token so scripts and agents can call /admin/api/* without a browser.
+const serviceTokenName = process.env.VIMEOPEN_SERVICE_TOKEN_NAME
+  ? assertServiceTokenName(process.env.VIMEOPEN_SERVICE_TOKEN_NAME)
+  : null;
+const serviceTokenFile = resolve(process.env.VIMEOPEN_SERVICE_TOKEN_FILE || ".vimeopen-service-token.json");
+const serviceTokenDuration = process.env.VIMEOPEN_SERVICE_TOKEN_DURATION || "8760h";
 
 const base = `https://api.cloudflare.com/client/v4/accounts/${accountId}`;
 async function cf(path, init = {}) {
@@ -78,34 +92,64 @@ if (!app) {
   }
 }
 
-const policies = await cf(`/access/apps/${app.id}/policies`);
-const accountMemberPolicies = policies.filter((policy) =>
-  policy.decision === "allow"
-  && policy.include?.length === 1
-  && policy.include[0]?.cloudflare_account_member?.account_id === accountId
-  && !(policy.require?.length)
-  && !(policy.exclude?.length));
-if (policies.some((policy) => !accountMemberPolicies.includes(policy))) {
+let policies = await cf(`/access/apps/${app.id}/policies`);
+const { accountMember: accountMemberPolicies, other: unexpectedPolicies } = classifyPolicies(policies, accountId);
+if (unexpectedPolicies.length) {
   throw new Error(
-    `The existing Access application for ${domain} contains policies other than the account-member-only policy. `
-    + "Review or remove those policies, then rerun.",
+    `The existing Access application for ${domain} contains policies other than the account-member policy and `
+    + "service-token policies. Review or remove those policies, then rerun.",
   );
 }
 if (accountMemberPolicies.length > 1) {
   throw new Error(`The Access application for ${domain} has duplicate account-member policies. Remove the duplicate, then rerun.`);
 }
-const hasAccountMemberPolicy = accountMemberPolicies.length === 1;
-if (!hasAccountMemberPolicy) {
+if (!accountMemberPolicies.length) {
   await cf(`/access/apps/${app.id}/policies`, {
     method: "POST",
     body: JSON.stringify({
       name: "Current Cloudflare account members",
       decision: "allow",
-      precedence: 1,
+      precedence: nextPrecedence(policies),
       include: [{ cloudflare_account_member: { account_id: accountId } }],
     }),
   });
   console.log("Created Cloudflare Account Member allow policy.");
+  policies = await cf(`/access/apps/${app.id}/policies`);
+}
+
+if (serviceTokenName) {
+  const tokens = await cf("/access/service_tokens");
+  const matching = tokens.filter((item) => item.name === serviceTokenName);
+  if (matching.length > 1) {
+    throw new Error(`More than one Access service token is named "${serviceTokenName}". Remove the duplicates, then rerun.`);
+  }
+  let serviceToken = matching[0];
+  if (!serviceToken) {
+    // Cloudflare returns the client secret only once, at creation: refuse before creating if it cannot be saved.
+    if (existsSync(serviceTokenFile)) {
+      throw new Error(`${serviceTokenFile} already exists. Move it away or set VIMEOPEN_SERVICE_TOKEN_FILE, then rerun.`);
+    }
+    serviceToken = await cf("/access/service_tokens", {
+      method: "POST",
+      body: JSON.stringify({ name: serviceTokenName, duration: serviceTokenDuration }),
+    });
+    writeFileSync(serviceTokenFile, `${JSON.stringify({
+      VIMEOPEN_ORIGIN: `https://${hostname}`,
+      CF_ACCESS_CLIENT_ID: serviceToken.client_id,
+      CF_ACCESS_CLIENT_SECRET: serviceToken.client_secret,
+    }, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    console.log(`Created Access service token "${serviceTokenName}"; its credentials are in ${serviceTokenFile} (mode 600).`);
+    console.log("The secret cannot be retrieved again. Store it in your secret manager, then delete the file.");
+  } else {
+    console.log(`Reusing Access service token "${serviceTokenName}" (expires ${serviceToken.expires_at ?? "never"}).`);
+  }
+  if (!policyAdmitsServiceToken(policies, serviceToken.id)) {
+    await cf(`/access/apps/${app.id}/policies`, {
+      method: "POST",
+      body: JSON.stringify(serviceTokenPolicyBody(serviceToken.id, serviceTokenName, nextPrecedence(policies))),
+    });
+    console.log(`Created Service Auth policy admitting "${serviceTokenName}".`);
+  }
 }
 
 const temporaryDirectory = mkdtempSync(join(tmpdir(), "vimeopen-access-"));
