@@ -12,7 +12,10 @@ Environment:
   CLOUDFLARE_API_TOKEN     Optional Access configuration token
   CLOUDFLARE_ACCOUNT_ID    Required only when Wrangler has multiple accounts
   VIMEOPEN_PUBLIC_ORIGIN   Optional HTTPS custom domain/origin override
-  VIMEOPEN_SKIP_ACCESS=1   Deploy without configuring Cloudflare Access`);
+  VIMEOPEN_SKIP_ACCESS=1   Deploy without configuring Cloudflare Access
+  VIMEOPEN_SERVICE_TOKEN_NAME  Optional Access service token for scripted uploads (npm run upload)
+  VIMEOPEN_SERVICE_TOKEN_FILE  Where a newly created token's credentials are written
+                               (default .vimeopen-service-token.json)`);
   process.exit(0);
 }
 

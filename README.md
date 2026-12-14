@@ -146,6 +146,7 @@ The setup script discovers the team domain through the API. You do not need to c
 3. Add these account permissions with **Edit** access:
    - **Access: Apps and Policies**
    - **Access: Organizations, Identity Providers, and Groups**
+   - **Access: Service Tokens** (only needed for [scripted uploads](#scripted-uploads))
 4. Under account resources, include only the account that will host vimeOpen.
 5. Create and copy the token.
 6. Read it into `CLOUDFLARE_API_TOKEN` with hidden input, as shown above. Do not put it in `.dev.vars`, `wrangler.jsonc`, source control, or shell history.
@@ -325,6 +326,36 @@ npx wrangler tail
 
 The admin supports listing, filtering, publishing, unpublishing, resumable manual upload, replacement, retry, rollback, and deletion. Manual uploads are limited to 2 GiB and 15 minutes; Vimeo imports stream without that manual-upload ceiling.
 
+### Scripted uploads
+
+Scripts, CI jobs, and agents can upload without a browser by using a Cloudflare Access [service token](https://developers.cloudflare.com/cloudflare-one/identity/service-tokens/). Access validates the token at the edge and issues the same signed JWT a person receives, so the Worker's admin JWT check is unchanged.
+
+Create the token and its Service Auth policy by setting `VIMEOPEN_SERVICE_TOKEN_NAME` when running `npm run setup` or `npm run setup:access` (the Access configuration token needs the **Access: Service Tokens** permission):
+
+```sh
+export CLOUDFLARE_ACCOUNT_ID="your-account-id"
+export VIMEOPEN_HOSTNAME="video.example.com"
+export VIMEOPEN_SERVICE_TOKEN_NAME="vimeopen-uploader"
+read -s CLOUDFLARE_API_TOKEN
+export CLOUDFLARE_API_TOKEN
+npm run setup:access
+```
+
+Cloudflare reveals a service token's secret only once, so setup writes the new credentials to `.vimeopen-service-token.json` (mode 600, gitignored; override with `VIMEOPEN_SERVICE_TOKEN_FILE`) and never prints them. Move them into a secret manager and delete the file. Rerunning setup reuses the existing token and only ensures it is admitted; to rotate, refresh or delete the token in **Zero Trust → Access controls → Service credentials**. The token expires after one year by default (`VIMEOPEN_SERVICE_TOKEN_DURATION`, for example `17520h`).
+
+The account-member browser policy stays in place. Setup accepts only that policy and Service Auth policies that name specific service tokens; any other policy on the admin application stops setup for review.
+
+Upload a file, wait for the transcode, and publish it:
+
+```sh
+export VIMEOPEN_CREDENTIALS_FILE=.vimeopen-service-token.json   # or set the three variables below
+# export VIMEOPEN_ORIGIN=https://video.example.com
+# export CF_ACCESS_CLIENT_ID=... CF_ACCESS_CLIENT_SECRET=...
+npm run upload -- ./launch.mp4 --id launch-2026 --title "Launch video" --publish
+```
+
+The command reads the duration with `ffprobe` (pass `--duration` if FFmpeg is not installed), uploads 16 MiB parts with retries, polls until the version is `ready` or `failed`, and prints JSON with the video ID, version ID, status, published state, and iframe URL. Use `--replace` to upload a new version of an existing ID and `--no-wait` to return as soon as the upload is complete. The full deployment (`npm run deploy`) must be active; playback-only mode has no upload API.
+
 ## Paid encoding and Free playback
 
 Workers Paid is required while vimeOpen imports, uploads, replaces, retries, or re-encodes video because those operations run FFmpeg in Cloudflare Containers. Containers are not used to serve an already encoded video. Normal playback reads metadata from D1 and streams HLS playlists and segments from R2 through the Worker.
@@ -382,6 +413,7 @@ Pricing and included allowances change. Review the current [Workers pricing](htt
 ## Security notes
 
 - `/admin/*` is protected both by Cloudflare Access and Worker-side JWT verification.
+- Optional Access service tokens grant full admin API access, including deletion. Keep them in a secret manager and scope one token per caller so each can be revoked independently.
 - Vimeo credentials are encrypted with AES-256-GCM and never sent to Containers.
 - Workflow payloads contain internal IDs, not plaintext Vimeo credentials.
 - Containers receive time-limited source access and may write only beneath the assigned version prefix.

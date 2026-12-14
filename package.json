@@ -14,7 +14,8 @@
     "deploy": "npm run check && wrangler deploy && wrangler d1 migrations apply DB --remote",
     "deploy:playback": "node scripts/deploy-playback.mjs",
     "setup": "node scripts/setup.mjs",
-    "setup:access": "node scripts/configure-access.mjs"
+    "setup:access": "node scripts/configure-access.mjs",
+    "upload": "node scripts/upload.mjs"
   },
   "dependencies": {
     "@cloudflare/containers": "0.3.7",
